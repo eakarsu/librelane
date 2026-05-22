@@ -36,6 +36,141 @@ from cloup.constraints import (
     mutually_exclusive,
 )
 
+# ---------------------------------------------------------------------------
+# AI integration helpers
+# ---------------------------------------------------------------------------
+
+def _ai_explain_drc(flow: Any, error_message: str) -> None:
+    """
+    After a DRC-related FlowError, inspect the last-known metrics from any
+    executed steps and call the DRC explainer AI for each DRC metric that
+    reports a non-zero error count.
+    """
+    from .ai import explain_drc_violation
+
+    # Collect the latest metrics by walking executed step objects.
+    metrics: Dict[str, Any] = {}
+    if flow.step_objects:
+        for step in flow.step_objects:
+            if step.state_out is not None:
+                metrics.update(step.state_out.metrics)
+
+    # Map metric key patterns to human-readable rule names.
+    drc_metric_map = {
+        "route__drc_errors": "Routing DRC (TritonRoute)",
+        "magic__drc_error__count": "Magic DRC",
+        "magic__illegal_overlap__count": "Magic Illegal Overlap",
+        "klayout__drc_error__count": "KLayout DRC",
+    }
+
+    explained_any = False
+    for metric_key, rule_name in drc_metric_map.items():
+        count = metrics.get(metric_key)
+        if count is not None and int(count) > 0:
+            violation_details = {
+                "error_count": int(count),
+                "metric_key": metric_key,
+                "flow_error": error_message,
+                "design_metrics": {
+                    k: v for k, v in metrics.items()
+                    if any(tag in k for tag in ("area", "power", "route", "design"))
+                },
+            }
+            try:
+                explanation = explain_drc_violation(rule_name, violation_details)
+                print(
+                    f"\n[AI DRC Explainer] {rule_name} ({int(count)} violations):\n"
+                    f"{explanation}\n"
+                )
+                explained_any = True
+            except Exception as ai_err:
+                print(
+                    f"\n[AI DRC Explainer] Could not fetch explanation for "
+                    f"{rule_name}: {ai_err}"
+                )
+
+    if not explained_any:
+        # Generic explanation using the error message text.
+        try:
+            explanation = explain_drc_violation(
+                "Unknown DRC Rule",
+                {"flow_error": error_message, "metrics": metrics},
+            )
+            print(f"\n[AI DRC Explainer]:\n{explanation}\n")
+        except Exception as ai_err:
+            print(f"\n[AI DRC Explainer] Could not fetch explanation: {ai_err}")
+
+
+def _ai_suggest_timing(flow: Any) -> None:
+    """
+    After timing analysis, collect timing metrics from the last executed steps
+    and call the timing assistant AI to surface actionable fix suggestions.
+    """
+    from .ai import suggest_timing_fixes
+
+    metrics: Dict[str, Any] = {}
+    if flow.step_objects:
+        for step in flow.step_objects:
+            if step.state_out is not None:
+                metrics.update(step.state_out.metrics)
+
+    # Build a timing_report dict from the available metrics.
+    timing_report: Dict[str, Any] = {}
+
+    # Worst/total negative slack — keys follow OpenROAD naming conventions.
+    for wns_key in ("timing__setup__wns", "timing__hold__wns", "design__wns"):
+        if wns_key in metrics:
+            timing_report["wns"] = float(metrics[wns_key])
+            break
+
+    for tns_key in ("timing__setup__tns", "timing__hold__tns", "design__tns"):
+        if tns_key in metrics:
+            timing_report["tns"] = float(metrics[tns_key])
+            break
+
+    # Violation counts
+    timing_keys = {
+        "setup_violations": "timing__setup_vio__count",
+        "hold_violations": "timing__hold_vio__count",
+        "max_cap_violations": "design__max_cap_violation__count",
+        "max_slew_violations": "design__max_slew_violation__count",
+    }
+    for report_key, metric_key in timing_keys.items():
+        # The metric may have per-corner suffixes; aggregate the total.
+        total = 0
+        for k, v in metrics.items():
+            if k == metric_key or k.startswith(metric_key + ":"):
+                try:
+                    total += int(v)
+                except (TypeError, ValueError):
+                    pass
+        if total:
+            timing_report[report_key] = total
+
+    if not timing_report:
+        print(
+            "\n[AI Timing Assistant] No timing metrics found in flow output; "
+            "skipping AI suggestions.\n"
+        )
+        return
+
+    try:
+        suggestions = suggest_timing_fixes(timing_report)
+        if suggestions:
+            print("\n[AI Timing Assistant] Suggested fixes:")
+            for i, s in enumerate(suggestions, start=1):
+                print(
+                    f"  [{i}] Path: {s['path']}\n"
+                    f"      Type: {s['violation_type']}\n"
+                    f"      Fix:  {s['suggestion']}\n"
+                    f"      Est.: {s['estimated_improvement']}"
+                )
+            print()
+        else:
+            print("\n[AI Timing Assistant] No specific timing fixes suggested.\n")
+    except Exception as ai_err:
+        print(f"\n[AI Timing Assistant] Could not fetch suggestions: {ai_err}")
+
 
 from .__version__ import __version__
 from .state import State, DesignFormat
@@ -75,6 +210,9 @@ def run(
     initial_state_element_override: Sequence[str],
     view_save_path: Optional[str] = None,
     ef_view_save_path: Optional[str] = None,
+    ai_explain: bool = False,
+    apply_ai_suggestions: bool = False,
+    apply_ai_overwrite: bool = False,
 ):
     try:
         if len(config_files) == 0:
@@ -186,14 +324,78 @@ def run(
         err("LibreLane will now quit.")
         ctx.exit(1)
     except FlowError as e:
-        err(f"The following error was encountered while running the flow:\n{e}")
+        error_message = str(e)
+        err(f"The following error was encountered while running the flow:\n{error_message}")
+        if ai_explain:
+            # Determine whether this is a DRC-related failure by checking
+            # keywords in the error message or by inspecting failed step IDs.
+            drc_keywords = ("drc", "design rule", "illegal overlap", "klayout drc", "magic drc")
+            timing_keywords = ("setup", "hold", "slack", "timing violation", "wns", "tns")
+            lower_msg = error_message.lower()
+            if any(kw in lower_msg for kw in drc_keywords):
+                _ai_explain_drc(flow, error_message)
+            elif any(kw in lower_msg for kw in timing_keywords):
+                _ai_suggest_timing(flow)
+            else:
+                # Unknown failure type — attempt DRC explanation as a fallback.
+                _ai_explain_drc(flow, error_message)
         err("LibreLane will now quit.")
         ctx.exit(2)
+
+    # After a successful (or partially deferred) run, run timing AI if requested.
+    if ai_explain:
+        _ai_suggest_timing(flow)
 
     if vsp := view_save_path:
         state_out.save_snapshot(vsp)
     if evsp := ef_view_save_path:
         flow._save_snapshot_ef(evsp)
+
+    # ------------------------------------------------------------------
+    # AI-applied config patch with diff review (--apply-ai-suggestions)
+    # ------------------------------------------------------------------
+    if apply_ai_suggestions and config_files:
+        try:
+            from .ai import optimize_flow_config, write_optimized_config_with_diff
+
+            # Use first config file as the patch target.
+            target = common.Path(config_files[0])
+            # Collect metrics from the last executed step.
+            metrics: Dict[str, Any] = {}
+            if flow.step_objects:
+                for step in flow.step_objects:
+                    if step.state_out is not None:
+                        metrics.update(step.state_out.metrics)
+
+            # Load current config snapshot (best-effort JSON).
+            try:
+                import json as _json
+                current_config = _json.loads(open(str(target)).read())
+            except Exception:
+                current_config = {}
+
+            design_name = current_config.get("DESIGN_NAME", "design")
+            suggestions = optimize_flow_config(design_name, current_config, metrics)
+
+            if not suggestions:
+                print("\n[AI Config Optimizer] No changes recommended.\n")
+            else:
+                out, diff = write_optimized_config_with_diff(target, suggestions)
+                print(f"\n[AI Config Optimizer] Wrote {out}")
+                print("[AI Config Optimizer] Diff:")
+                print(diff or "(no textual diff)")
+
+                if apply_ai_overwrite:
+                    import shutil as _sh
+                    _sh.copy(out, target)
+                    print(f"[AI Config Optimizer] Overwrote {target}")
+                else:
+                    print(
+                        "[AI Config Optimizer] Dry-run mode — original config "
+                        "left unchanged. Pass --apply-ai-overwrite to commit."
+                    )
+        except Exception as ai_err:
+            print(f"[AI Config Optimizer] Failed: {ai_err}")
 
 
 def print_version(ctx: click.Context, param: click.Parameter, value: bool):
@@ -355,6 +557,27 @@ def cli_in_container(
     ctx.exit(0)
 
 
+def print_flow_risk(ctx: click.Context, param: click.Parameter, value: Tuple[str, ...]):
+    if not value:
+        return
+    from .flow_risk import FlowMetric, score_flow_risk
+
+    metrics = []
+    for raw in value:
+        parts = raw.split(":")
+        if len(parts) < 3:
+            raise click.BadParameter(
+                "Use NAME:VALUE:LIMIT[:DIRECTION[:WEIGHT]], e.g. setup_wns:-0.12:0:min:2"
+            )
+        name, value_s, limit_s = parts[:3]
+        direction = parts[3] if len(parts) >= 4 else "max"
+        weight = float(parts[4]) if len(parts) >= 5 else 1.0
+        metrics.append(FlowMetric(name, float(value_s), float(limit_s), direction, weight))
+    result = score_flow_risk(metrics)
+    click.echo(result)
+    ctx.exit(0)
+
+
 o = partial(option, show_default=True)
 
 
@@ -434,7 +657,45 @@ o = partial(option, show_default=True)
         default=None,
         help="Copies one of the LibreLane examples to the current working directory and runs it.",
     ),
+    o(
+        "--flow-risk-metric",
+        multiple=True,
+        is_eager=True,
+        callback=print_flow_risk,
+        help="Score flow risk from NAME:VALUE:LIMIT[:DIRECTION[:WEIGHT]] metrics and exit.",
+    ),
     constraint=mutually_exclusive,
+)
+@o(
+    "--ai-explain",
+    "ai_explain",
+    is_flag=True,
+    default=False,
+    help=(
+        "After each failed DRC check, call the AI DRC explainer and print a "
+        "plain-English explanation with fix suggestions. After timing analysis, "
+        "call the AI timing assistant and print actionable suggestions. "
+        "Requires OPENROUTER_API_KEY to be set (or LIBRELANE_AI_BACKEND=ollama)."
+    ),
+)
+@o(
+    "--apply-ai-suggestions",
+    "apply_ai_suggestions",
+    is_flag=True,
+    default=False,
+    help=(
+        "After a successful run, ask the AI config optimizer for suggestions "
+        "and write 'config.optimized.json' next to your config file with a "
+        "unified diff printed to stdout. Default is dry-run (no overwrite). "
+        "Pair with --apply-ai-overwrite to overwrite the original config."
+    ),
+)
+@o(
+    "--apply-ai-overwrite",
+    "apply_ai_overwrite",
+    is_flag=True,
+    default=False,
+    help="Overwrite the original config file when --apply-ai-suggestions is set.",
 )
 @cloup_flow_opts(
     _enable_debug_flags=True,

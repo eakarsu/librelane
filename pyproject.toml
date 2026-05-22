@@ -19,7 +19,7 @@ dependencies = [
   "deprecated>=1.2.10,<2",
   "lln-libparse==0.56.*",
   "psutil>=5.9.0",
-  "httpx>=0.22.0,<0.29",
+  "httpx>=0.25.0,<0.29",
   "klayout>=0.29.0,<0.32.0",
   "rapidfuzz>=3.9.0,<4",
   "yamlcore>=0.0.2,<0.1.0",

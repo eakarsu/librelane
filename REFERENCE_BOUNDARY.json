@@ -1,0 +1,50 @@
+{
+  "schema_version": 1,
+  "decision": "retain-as-pinned-upstream-fork-reference",
+  "application_intended": false,
+  "upstream": {
+    "name": "LibreLane",
+    "repository": "https://github.com/librelane/librelane",
+    "project_version": "3.0.2",
+    "last_identified_upstream_commit": "276a5c82b881a243b2b9654c08708bb0876918eb",
+    "upstream_maintainers": [
+      "Mohamed Gaber <donn@fossi-foundation.org>",
+      "Leo Moser <leo@fossi-foundation.org>"
+    ]
+  },
+  "local_fork": {
+    "repository": "https://github.com/eakarsu/librelane",
+    "custodian": "Erol Akarsu",
+    "reviewed_commit": "504a4aa4ad1c68a6f52a8188b39da090de95ac01",
+    "regular_package_files": 219,
+    "package_manifest_sha256": "ad74126efd1b4836e8c8256743075a5db1d0dee449482b32039d63baf9147290",
+    "contains_local_overlay": true,
+    "overlay_status": "unsupported-pending-independent-review"
+  },
+  "submodules": [
+    {
+      "path": "test/designs",
+      "repository": "https://github.com/librelane/librelane-ci-designs.git",
+      "commit": "9b3bebe834ccd972a5b4f10d82c32354f9a6a1ca",
+      "checkout_present": false
+    },
+    {
+      "path": "test/steps/all",
+      "repository": "https://github.com/librelane/librelane-step-unit-tests.git",
+      "commit": "8626ef86424e219322314a553deab6c535957355",
+      "checkout_present": false
+    }
+  ],
+  "license": {
+    "code": "Apache-2.0",
+    "nix_files": "MIT",
+    "license_file_sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+  },
+  "supported_local_entry_points": {
+    "validate_reference": "./start.sh verify",
+    "show_status": "./start.sh status"
+  },
+  "upstream_runtime_entry_point": "python3 -m librelane",
+  "runtime_support_status": "not-operated-or-supported-by-this-local-portfolio",
+  "security_patch_responsibility": "Local custodian must review upstream advisories and local-overlay changes before importing a new pinned revision."
+}
